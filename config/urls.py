@@ -6,11 +6,15 @@ from django.urls import include
 from django.urls import path
 from django.views import defaults as default_views
 
+from navi_backend.core.views import internal_metrics
 from navi_backend.payments.api.views import StripeWebhookView
 
 urlpatterns = [
     path("", lambda response: JsonResponse({"status": "ok"}), name="ro"),
     path("health/", lambda response: JsonResponse({"status": "ok"}), name="health"),
+    # Prometheus scrape target. The Cloudflare tunnel routes every path on
+    # api.navitascoffee.com here, so the view itself refuses non-pod-IP hosts.
+    path("metrics", internal_metrics, name="prometheus-django-metrics"),
     # Django Admin
     path(settings.ADMIN_URL, admin.site.urls),
     path("accounts/", include("allauth.urls")),

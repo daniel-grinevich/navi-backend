@@ -16,7 +16,7 @@ def start_expiry_clock_at_launch(apps, schema_editor):
 
 class Migration(migrations.Migration):
     dependencies = [
-        ("awards", "0005_rewards_promotions_and_redemptions"),
+        ("awards", "0006_rewards_promotions_and_redemptions"),
     ]
 
     operations = [

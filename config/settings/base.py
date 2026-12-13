@@ -65,6 +65,12 @@ if "POSTGRES_PASSWORD_FILE" in os.environ:
         logging.getLogger(__name__).warning("Failed to read password file: %s", e)
 
 DATABASES["default"]["ATOMIC_REQUESTS"] = True
+# Thin wrapper around the postgresql engine that exports query/connection
+# metrics (django_db_*) to Prometheus
+DATABASES["default"]["ENGINE"] = "django_prometheus.db.backends.postgresql"
+# Don't touch the DB at import time to export migration state; the PreSync
+# migrate job owns that concern
+PROMETHEUS_EXPORT_MIGRATIONS = False
 
 # Celery config
 CELERY_BROKER_URL = env("CELERY_BROKER_URL", default="redis://redis:6379/0")
@@ -76,13 +82,34 @@ CELERY_TIMEZONE = TIME_ZONE
 # Workers use our dictConfig (see navi_backend/core/logging/celery.py);
 # backup for the setup_logging signal so Celery never reformats the root logger
 CELERY_WORKER_HIJACK_ROOT_LOGGER = False
-# Recurring jobs, run by `celery beat` (schedule times are in CELERY_TIMEZONE).
+# Without these, each worker forks one child per *node* CPU (it can't see the
+# pod's CPU limit), i.e. 4+ copies of Django per pod -> OOM at the 512Mi limit.
+CELERY_WORKER_CONCURRENCY = env.int("CELERY_WORKER_CONCURRENCY", default=2)
+# Recycle a child once its RSS passes this many KiB (WeasyPrint PDFs bloat it).
+CELERY_WORKER_MAX_MEMORY_PER_CHILD = env.int(
+    "CELERY_WORKER_MAX_MEMORY_PER_CHILD",
+    default=200_000,
+)
+# All tasks use the single default queue; every worker consumes it. If a task
+# ever needs isolation (dedicated workers), add CELERY_TASK_QUEUES/ROUTES here
+# rather than queue= at call sites or -Q in start scripts.
 CELERY_BEAT_SCHEDULE = {
     "expire-inactive-loyalty-points": {
         "task": "navi_backend.awards.tasks.expire_inactive_points_task",
-        "schedule": crontab(hour=3, minute=0),
+        "schedule": crontab(hour="3", minute="15"),
+    },
+    "refresh-effective-tax-rates": {
+        "task": "navi_backend.payments.tasks.refresh_effective_tax_rates",
+        # Nightly at 03:00; jurisdiction rates change rarely, so daily is ample.
+        "schedule": crontab(hour="3", minute="0"),
+    },
+    "purge-old-device-events": {
+        "task": "navi_backend.devices.tasks.purge_old_device_events",
+        "schedule": crontab(hour="3", minute="30"),
     },
 }
+# How long the device event log (connects, claims, brews, ...) is kept.
+DEVICE_EVENT_RETENTION_DAYS = env.int("DEVICE_EVENT_RETENTION_DAYS", default=30)
 
 # https://docs.djangoproject.com/en/stable/ref/settings/#std:setting-DEFAULT_AUTO_FIELD
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
@@ -122,6 +149,7 @@ THIRD_PARTY_APPS = [
     "drf_spectacular",
     "django_celery_beat",
     "storages",
+    "django_prometheus",
 ]
 
 LOCAL_APPS = [
@@ -170,8 +198,12 @@ PASSWORD_HASHERS = [
 # Payment
 STRIPE_API_KEY = os.getenv("STRIPE_API_KEY")
 STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET")
-
 STRIPE_PUBLISHABLE_KEY = env("STRIPE_PUBLISHABLE_KEY", default="")
+
+# Tax rates are pulled per NaviPort jurisdiction from TaxJar by a nightly job
+# and cached in the EffectiveTaxRate table; the scan-time charge reads the
+# cached rate instead of calling a tax API in the Pi's critical path.
+TAXJAR_API_KEY = env("TAXJAR_API_KEY", default="")
 # https://docs.djangoproject.com/en/dev/ref/settings/#auth-password-validators
 AUTH_PASSWORD_VALIDATORS = [
     {
@@ -186,7 +218,10 @@ AUTH_PASSWORD_VALIDATORS = [
 # ------------------------------------------------------------------------------
 # https://docs.djangoproject.com/en/dev/ref/settings/#middleware
 MIDDLEWARE = [
-    # First so every log line is tagged with a request_id, and (response
+    # Outermost pair: Before starts the request timer, After (last in the
+    # list) records it — together they measure the whole stack
+    "django_prometheus.middleware.PrometheusBeforeMiddleware",
+    # Early so every log line is tagged with a request_id, and (response
     # phase runs in reverse) the log context is cleared after everything else
     "navi_backend.core.middleware.RequestLogContextMiddleware",
     "django.middleware.security.SecurityMiddleware",
@@ -200,6 +235,7 @@ MIDDLEWARE = [
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
     "allauth.account.middleware.AccountMiddleware",
+    "django_prometheus.middleware.PrometheusAfterMiddleware",
 ]
 
 # STATIC
@@ -222,6 +258,25 @@ STATICFILES_FINDERS = [
 MEDIA_ROOT = str(APPS_DIR / "media")
 # https://docs.djangoproject.com/en/dev/ref/settings/#media-url
 MEDIA_URL = "/media/"
+
+# OBJECT STORAGE (S3-compatible)
+# ------------------------------------------------------------------------------
+# S3-compatible storage for user media/uploads. All values come from the env so
+# the same code targets Cloudflare R2 (production) and in-cluster MinIO (staging).
+# staging.py / production.py set STORAGES["default"] = S3_MEDIA_STORAGE; local and
+# test keep filesystem storage. Buckets are PRIVATE, so files are served via
+# short-lived presigned URLs (AWS_QUERYSTRING_AUTH).
+AWS_ACCESS_KEY_ID = env("S3_ACCESS_KEY_ID", default="")
+AWS_SECRET_ACCESS_KEY = env("S3_SECRET_ACCESS_KEY", default="")
+AWS_STORAGE_BUCKET_NAME = env("S3_BUCKET_NAME", default="")
+AWS_S3_ENDPOINT_URL = env("S3_ENDPOINT_URL", default="")
+AWS_S3_REGION_NAME = env("S3_REGION", default="auto")
+AWS_S3_SIGNATURE_VERSION = "s3v4"
+AWS_S3_ADDRESSING_STYLE = "path"  # R2 and MinIO both prefer path-style URLs
+AWS_DEFAULT_ACL = None  # private bucket; no per-object ACLs
+AWS_QUERYSTRING_AUTH = True  # serve media via signed, expiring URLs
+AWS_QUERYSTRING_EXPIRE = env.int("S3_QUERYSTRING_EXPIRE", default=3600)
+S3_MEDIA_STORAGE = {"BACKEND": "storages.backends.s3.S3Storage"}
 
 # TEMPLATES
 # ------------------------------------------------------------------------------
@@ -297,6 +352,10 @@ SIMPLE_JWT = {
 # REDIRECT_URI must exactly match an "Authorized redirect URI" registered there
 # and point at this backend's callback. FRONTEND_URL is where the callback
 # sends the browser after setting the auth cookies.
+# This pod's own IP, via the Downward API (rainbow-road navi/base/navi-api.yaml).
+# Prometheus scrapes /metrics at it; see navi_backend.core.views.internal_metrics.
+POD_IP = env("POD_IP", default="")
+
 GOOGLE_OAUTH_CLIENT_ID = env("GOOGLE_OAUTH_CLIENT_ID", default="")
 GOOGLE_OAUTH_CLIENT_SECRET = env("GOOGLE_OAUTH_CLIENT_SECRET", default="")
 GOOGLE_OAUTH_REDIRECT_URI = env(
@@ -307,6 +366,12 @@ FRONTEND_URL = env("FRONTEND_URL", default="http://localhost:5173")
 # Public origin of THIS backend -- used to build absolute magic-link URLs that
 # the browser opens to have cookies set before redirecting to FRONTEND_URL.
 BACKEND_URL = env("BACKEND_URL", default="http://localhost:8000")
+
+# NAVI PORTS
+# ------------------------------------------------------------------------------
+# Rough seconds per drink in a port's queue, used for the customer-facing wait
+# estimate on the sticker deep link (est_wait_seconds = queue_length * this).
+NAVI_PORT_SECONDS_PER_DRINK = env.int("NAVI_PORT_SECONDS_PER_DRINK", default=90)
 
 # SMS (passwordless OTP + notifications)
 # ------------------------------------------------------------------------------
@@ -341,7 +406,8 @@ SMS_BACKEND = env("SMS_BACKEND", default="console")
 # Django Admin URL.
 ADMIN_URL = "admin/"
 # https://docs.djangoproject.com/en/dev/ref/settings/#admins
-ADMINS = [("""James Ridgeway""", "jamesaridgeway@gmail.com")]
+# Comma-separated emails. Only mailed when DJANGO_ERROR_EMAILS is on (production).
+ADMINS = [(email, email) for email in env.list("DJANGO_ADMINS", default=[])]
 # https://docs.djangoproject.com/en/dev/ref/settings/#managers
 MANAGERS = ADMINS
 # https://cookiecutter-django.readthedocs.io/en/latest/settings.html#other-environment-settings
@@ -350,6 +416,9 @@ DJANGO_ADMIN_FORCE_ALLAUTH = env.bool("DJANGO_ADMIN_FORCE_ALLAUTH", default=Fals
 
 # LOGGING
 # ------------------------------------------------------------------------------
+# Deployment environment stamped onto every log line (see StaticFieldsFilter)
+# and reused by Sentry later. Overridden in staging.py / production.py.
+ENVIRONMENT = "local"
 # https://docs.djangoproject.com/en/dev/ref/settings/#logging
 # See https://docs.djangoproject.com/en/dev/topics/logging for
 # more details on how to customize your logging configuration.
@@ -361,6 +430,9 @@ LOGGING = {
     "disable_existing_loggers": False,
     "filters": {
         "log_context": {"()": "navi_backend.core.logging.filters.LogContextFilter"},
+        "static_fields": {
+            "()": "navi_backend.core.logging.filters.StaticFieldsFilter",
+        },
     },
     "formatters": {
         "json": {
@@ -381,11 +453,17 @@ LOGGING = {
         "console": {
             "class": "logging.StreamHandler",
             "stream": "ext://sys.stdout",
-            "filters": ["log_context"],
+            "filters": ["log_context", "static_fields"],
             "formatter": "json",
         },
     },
     "root": {"level": "INFO", "handlers": ["console"]},
+    "loggers": {
+        # Replaces Django's default "django" logger, which mails ADMINS on every
+        # error; records still reach root's console. Production opts back in to
+        # 500 emails via DJANGO_ERROR_EMAILS.
+        "django": {"handlers": [], "level": "INFO"},
+    },
 }
 
 REDIS_URL = env("REDIS_URL", default="redis://redis:6379/0")
@@ -398,7 +476,7 @@ REDIS_SSL = REDIS_URL.startswith("rediss://")
 # https://docs.djangoproject.com/en/dev/ref/settings/#caches
 CACHES = {
     "default": {
-        "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+        "BACKEND": "django_prometheus.cache.backends.locmem.LocMemCache",
         "LOCATION": "",
     },
 }

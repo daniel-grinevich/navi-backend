@@ -5,7 +5,7 @@ from django.db.models.functions import Greatest
 
 
 def dedupe_order_points(apps, schema_editor):
-    """Keep one ORDER ledger entry per order before it becomes unique (0005).
+    """Keep one ORDER ledger entry per order before it becomes unique (0006).
 
     The old ``.exists()`` idempotency check could race on retried tasks. Any
     duplicate grant is removed and its points and order count are taken back
@@ -39,7 +39,7 @@ def dedupe_order_points(apps, schema_editor):
 
 class Migration(migrations.Migration):
     dependencies = [
-        ("awards", "0003_alter_award_threshold_awardlevel_useraward_level_and_more"),
+        ("awards", "0004_award_category_useraward_level_history"),
     ]
 
     operations = [

@@ -12,7 +12,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('awards', '0004_dedupe_order_points'),
+        ('awards', '0005_dedupe_order_points'),
         ('menu', '0007_alter_customization_price'),
         ('orders', '0011_alter_machineerrorlog_created_by_and_more'),
         migrations.swappable_dependency(settings.AUTH_USER_MODEL),

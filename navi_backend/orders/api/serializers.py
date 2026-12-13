@@ -5,6 +5,8 @@ from navi_backend.awards.models import Reward
 from navi_backend.awards.models import RewardRedemption
 from navi_backend.core.api import BaseModelSerializer
 from navi_backend.core.api.mixins import ReadOnlyAuditMixin
+from navi_backend.devices.services.port_status import ensure_port_accepting_orders
+from navi_backend.devices.services.port_status import ensure_port_supports_items
 from navi_backend.menu.models import Customization
 from navi_backend.menu.models import MenuItem
 from navi_backend.orders.models import Order
@@ -69,7 +71,9 @@ class OrderItemSerializer(ReadOnlyAuditMixin, serializers.ModelSerializer):
     unit_price = serializers.DecimalField(
         read_only=True, max_digits=8, decimal_places=2
     )
-    menu_item = serializers.PrimaryKeyRelatedField(queryset=MenuItem.objects.all())
+    # Only orderable items: archived/inactive/deleted ones keep a stored price
+    # but must not be purchasable.
+    menu_item = serializers.PrimaryKeyRelatedField(queryset=MenuItem.objects.active())
     reward = reward_field()
 
     class Meta:
@@ -116,7 +120,11 @@ class MachineOrderSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Order
-        fields = ["id", "order_status", "items"]
+        fields = ["id", "order_status", "is_test", "items"]
+
+
+class RefundRequestSerializer(serializers.Serializer):
+    reason = serializers.CharField(max_length=500)
 
 
 class OrderRedemptionSerializer(serializers.ModelSerializer):
@@ -147,9 +155,15 @@ class OrderSerializer(BaseModelSerializer):
     redemptions = OrderRedemptionSerializer(
         source="reward_redemptions", many=True, read_only=True
     )
+    tax = serializers.SerializerMethodField()
+    total = serializers.SerializerMethodField()
     points_earned = serializers.SerializerMethodField()
 
     show_only_to_admin_fields = ()
+    # Status moves only through services (machine scan/complete, cancel,
+    # dispatch) and routing is fixed at checkout; customers can't rewrite
+    # either on an existing order.
+    staff_only_update_fields = ("order_status", "navi_port")
 
     class Meta:
         model = Order
@@ -162,6 +176,8 @@ class OrderSerializer(BaseModelSerializer):
             "discount_total",
             "redemptions",
             "points_earned",
+            "tax",
+            "total",
             "slug",
             "items",
             "order_status",
@@ -173,6 +189,36 @@ class OrderSerializer(BaseModelSerializer):
             "partial_update": ["navi_port", "items", "order_status"],
         }
 
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        if self.instance is None:
+            # Orders are always placed at a specific NaviPort: it scopes which
+            # Pi may see and claim the order, and sets the tax jurisdiction.
+            navi_port = attrs.get("navi_port")
+            if not navi_port:
+                raise serializers.ValidationError(
+                    {"navi_port": "Choose a NaviPort location for this order."}
+                )
+            # Only new orders: an existing order keeps its place even if the
+            # port is paused afterwards.
+            ensure_port_accepting_orders(navi_port)
+            ensure_port_supports_items(
+                navi_port, [item["menu_item"] for item in attrs.get("items", [])]
+            )
+            return attrs
+        if self._request_is_staff():
+            return attrs
+        blocked = [f for f in self.staff_only_update_fields if f in self.initial_data]
+        if blocked:
+            raise serializers.ValidationError(
+                dict.fromkeys(blocked, "Only staff can change this field.")
+            )
+        return attrs
+
+    def _request_is_staff(self):
+        request = self.context.get("request")
+        return bool(request and request.user.is_staff)
+
     def get_qr_token(self, obj):
         """Signed token the phone renders as a QR for the Pi to scan.
 
@@ -180,7 +226,19 @@ class OrderSerializer(BaseModelSerializer):
         """
         if obj.order_status != "O":
             return None
-        return make_qr_token(obj.id)
+        return make_qr_token(obj)
+
+    def get_tax(self, obj):
+        """Jurisdiction tax computed by Stripe Tax at order creation."""
+        if obj.payment:
+            return obj.payment.tax_amount
+        return None
+
+    def get_total(self, obj):
+        """Amount actually authorized on the card: subtotal + tax."""
+        if obj.payment:
+            return obj.payment.total_amount
+        return None
 
     def get_points_earned(self, obj) -> int:
         """Base + promotion points granted for this order (0 until completed).

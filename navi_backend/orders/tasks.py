@@ -1,20 +1,23 @@
-import logging
-
 from celery import shared_task
 from django.core.files.base import ContentFile
 from django.template.loader import render_to_string
 from weasyprint import HTML
 
+from navi_backend.core.logging import get_logger
 from navi_backend.notifications.tasks import send_invoice_email
 from navi_backend.orders.models import Order
+from navi_backend.orders.services.refund_order_service import RefundError
+from navi_backend.orders.services.refund_order_service import RefundOrderService
 from navi_backend.payments.models import Invoice
+
+logger = get_logger(__name__)
 
 
 @shared_task(bind=True, autoretry_for=(Exception,), retry_backoff=True, max_retries=5)
 def create_order_invoice(self, order_id):
-    logging.info("starting to create order invoice! ")
+    logger.info("order_invoice_create_started", order_id=order_id)
     if order_id is None:
-        logging.error("Order id was None.")
+        logger.error("order_invoice_missing_order_id")
         msg = "order_id cannot be None"
         raise ValueError(msg)
 
@@ -33,7 +36,7 @@ def create_order_invoice(self, order_id):
         defaults={"created_by": order.created_by, "updated_by": order.updated_by},
     )
 
-    logging.info(f"Created Invoice #{invoice.id}")  # NOQA: G004
+    logger.info("order_invoice_created", invoice_id=invoice.id, order_id=order.id)
 
     html = render_to_string(
         "invoices/order_pdf.html",
@@ -47,4 +50,19 @@ def create_order_invoice(self, order_id):
         save=True,
     )
 
-    send_invoice_email.apply_async(args=[order.user.id, invoice.id], queue="email")
+    send_invoice_email.apply_async(args=[order.user.id, invoice.id])
+
+
+@shared_task(bind=True, autoretry_for=(Exception,), retry_backoff=True, max_retries=8)
+def refund_order(self, order_id, reason):
+    """Retry a refund that failed inline (e.g. Stripe was unreachable).
+
+    Safe to re-run: the Stripe call reuses the order's refund idempotency key,
+    and an already-refunded order is a no-op.
+    """
+    try:
+        RefundOrderService.refund(order_id, reason, notify=False)
+    except RefundError as exc:
+        logger.info(
+            "order_refund_retry_skipped", order_id=order_id, reason=type(exc).__name__
+        )

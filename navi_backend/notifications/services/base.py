@@ -2,19 +2,23 @@
 
 Concrete channels (email, SMS, …) live in their own modules and self-register
 with :class:`~navi_backend.notifications.services.factory.NotificationFactory`.
-Preference gating is centralised here: when a caller passes ``user`` and
-``category``, :meth:`NotificationService.send` consults the user's preferences
-and skips muted notifications, so no individual sender has to remember to.
+Gating is centralised here so no individual sender has to remember it:
+:meth:`NotificationService.send` first honours the admin's global kill switches
+(``services.global_settings``), then — when a caller passes ``user`` and
+``category`` — the user's own preferences.
 """
 
-import logging
 from abc import ABC
 from abc import abstractmethod
 from dataclasses import dataclass
 
+from navi_backend.core.logging import get_logger
+from navi_backend.notifications.services.global_settings import is_globally_enabled
 from navi_backend.notifications.services.preferences import should_send
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
+
+DISABLED_GLOBALLY = "disabled_globally"
 
 
 @dataclass
@@ -32,19 +36,22 @@ class NotificationService(ABC):
         # When both are set, send() enforces the user's (channel, category) opt-in.
         self.user = user
         self.category = category
-        self.is_sent = False
+        self.is_sent: bool | None = False
         self.error = ""
         self.skipped = False
+        self.original_reason: str | None = None
 
     def send(self):
+        if not is_globally_enabled(self.kind, self.category):
+            return self._skip_disabled_globally()
         if self._muted():
             self.skipped = True
             self.is_sent = None
             logger.info(
-                "Skipping %s/%s notification to %s: user opted out",
-                self.kind,
-                self.category,
-                self.recipient,
+                "notification_skipped_opted_out",
+                kind=self.kind,
+                category=self.category,
+                recipient=self.recipient,
             )
             self._log()
             return False
@@ -54,13 +61,41 @@ class NotificationService(ABC):
             self.is_sent = True
         except Exception as e:
             logger.exception(
-                "Failed to send %s notification to %s", self.kind, self.recipient
+                "notification_send_failed",
+                kind=self.kind,
+                recipient=self.recipient,
             )
             self.error = str(e)
             self.is_sent = False
         finally:
             self._log()
         return bool(self.is_sent)
+
+    def _skip_disabled_globally(self):
+        """Log the skip under ``reason="disabled_globally"``.
+
+        The caller's reason moves to ``original_reason`` so the log still says
+        what was suppressed (channels add it to ``meta`` via :meth:`_meta`).
+        """
+        self.skipped = True
+        self.is_sent = None
+        self.original_reason = self.reason
+        self.reason = DISABLED_GLOBALLY
+        logger.info(
+            "notification_skipped_disabled_globally",
+            kind=self.kind,
+            category=self.category,
+            original_reason=self.original_reason,
+            recipient=self.recipient,
+        )
+        self._log()
+        return False
+
+    def _meta(self, **extra):
+        meta = {**extra, "skipped": self.skipped}
+        if self.original_reason is not None:
+            meta["original_reason"] = self.original_reason
+        return meta
 
     def _muted(self):
         """Honour the user's per-(channel, category) preference when known."""
