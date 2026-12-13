@@ -12,6 +12,7 @@ from decimal import Decimal
 
 from django.db import transaction
 
+from navi_backend.awards.services.refund_service import settle_refunded_order
 from navi_backend.core.logging import get_logger
 from navi_backend.orders.models import Order
 from navi_backend.orders.models import Status
@@ -83,6 +84,7 @@ class RefundOrderService:
                 claimed_at=None,
             )
             rotate_qr_nonce(order.pk)
+            settle_refunded_order(order)
 
         logger.info(
             "order_refunded",

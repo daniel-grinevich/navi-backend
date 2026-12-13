@@ -5,6 +5,7 @@ from rest_framework.decorators import action
 from rest_framework.permissions import IsAdminUser
 from rest_framework.response import Response
 
+from navi_backend.core.api.mixins.protected_destroy_mixin import ProtectedDestroyMixin
 from navi_backend.core.api.mixins.track_user_mixin import TrackUserMixin
 from navi_backend.core.cache import get_or_set_safe
 from navi_backend.core.cache import versioned_key
@@ -23,7 +24,7 @@ from navi_backend.menu.models import MenuItem
 from navi_backend.menu.models import MenuItemIngredient
 
 
-class MenuItemViewSet(TrackUserMixin, viewsets.ModelViewSet):
+class MenuItemViewSet(ProtectedDestroyMixin, TrackUserMixin, viewsets.ModelViewSet):
     queryset = MenuItem.objects.all()
     serializer_class = MenuItemSerializer
     permission_classes = [IsAdminUser | ReadOnly]
@@ -142,13 +143,17 @@ class MenuItemViewSet(TrackUserMixin, viewsets.ModelViewSet):
         return Response(MenuItemIngredientSerializer(ingredients, many=True).data)
 
 
-class CustomizationViewSet(TrackUserMixin, viewsets.ModelViewSet):
+class CustomizationViewSet(
+    ProtectedDestroyMixin, TrackUserMixin, viewsets.ModelViewSet
+):
     queryset = Customization.objects.all()
     serializer_class = CustomizationSerializer
     permission_classes = [IsAdminUser | ReadOnly]
 
 
-class CustomizationGroupViewSet(TrackUserMixin, viewsets.ModelViewSet):
+class CustomizationGroupViewSet(
+    ProtectedDestroyMixin, TrackUserMixin, viewsets.ModelViewSet
+):
     queryset = CustomizationGroup.objects.all()
     serializer_class = CustomizationGroupSerializer
     permission_classes = [IsAdminUser | ReadOnly]
@@ -163,7 +168,7 @@ class CustomizationGroupViewSet(TrackUserMixin, viewsets.ModelViewSet):
         return qs.filter(category__name=category_name)
 
 
-class CategoryViewSet(TrackUserMixin, viewsets.ModelViewSet):
+class CategoryViewSet(ProtectedDestroyMixin, TrackUserMixin, viewsets.ModelViewSet):
     queryset = Category.objects.all()
     serializer_class = CategorySerializer
     permission_classes = [IsAdminUser | ReadOnly]

@@ -6,6 +6,9 @@ from weasyprint import HTML
 from navi_backend.core.logging import get_logger
 from navi_backend.notifications.tasks import send_invoice_email
 from navi_backend.orders.models import Order
+from navi_backend.orders.services.abandoned_order_service import (
+    cancel_abandoned_reward_orders,
+)
 from navi_backend.orders.services.refund_order_service import RefundError
 from navi_backend.orders.services.refund_order_service import RefundOrderService
 from navi_backend.payments.models import Invoice
@@ -23,7 +26,11 @@ def create_order_invoice(self, order_id):
 
     order = (
         Order.objects.select_related("user", "navi_port", "payment")
-        .prefetch_related("items__menu_item", "items__customizations__customization")
+        .prefetch_related(
+            "items__menu_item",
+            "items__customizations__customization",
+            "reward_redemptions__reward",
+        )
         .get(id=order_id)
     )
 
@@ -47,6 +54,14 @@ def create_order_invoice(self, order_id):
     )
 
     send_invoice_email.apply_async(args=[order.user.id, invoice.id])
+
+
+@shared_task
+def cancel_abandoned_reward_orders_task():
+    """Every few minutes (celery-beat): free points stuck in unpaid checkouts."""
+    cancelled = cancel_abandoned_reward_orders()
+    logger.info("abandoned_reward_orders_cancelled", count=cancelled)
+    return cancelled
 
 
 @shared_task(bind=True, autoretry_for=(Exception,), retry_backoff=True, max_retries=8)

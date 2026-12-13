@@ -1,6 +1,7 @@
 import stripe
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.db.models import Q
 from django.http import Http404
 from django.shortcuts import get_object_or_404
 from django.utils.decorators import method_decorator
@@ -13,6 +14,9 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.viewsets import ReadOnlyModelViewSet
 
+from navi_backend.awards.models import RewardRedemption
+from navi_backend.awards.services.redemption_service import release_redemptions
+from navi_backend.awards.services.redemption_service import reverse_order_redemptions
 from navi_backend.core.api import BaseModelViewSet
 from navi_backend.core.api.mixins import UserScopedQuerySetMixin
 from navi_backend.core.api.mixins.track_user_mixin import TrackUserMixin
@@ -23,6 +27,7 @@ from navi_backend.devices.models import NaviPort
 from navi_backend.orders.models import Order
 from navi_backend.orders.models import OrderCustomization
 from navi_backend.orders.models import OrderItem
+from navi_backend.orders.services.cancel_order_service import cancel_unclaimed_order
 from navi_backend.orders.services.refund_order_service import AlreadyRefundedError
 from navi_backend.orders.services.refund_order_service import NotChargedError
 from navi_backend.orders.services.refund_order_service import RefundOrderService
@@ -47,6 +52,15 @@ class RefundFailed(APIException):
     default_code = "refund_failed"
 
 
+# Order.price walks items + customizations and subtracts reward discounts, and
+# OrderSerializer sums earned points: prefetch all of it so lists don't N+1.
+ORDER_PREFETCH = (
+    "items__customizations",
+    "reward_redemptions__reward",
+    "points_transactions",
+)
+
+
 class OrderViewSet(UserScopedQuerySetMixin, BaseModelViewSet):
     serializer_class = OrderSerializer
     pagination_class = StandardResultsSetPagination
@@ -60,11 +74,7 @@ class OrderViewSet(UserScopedQuerySetMixin, BaseModelViewSet):
     }
 
     def get_queryset(self):
-        # Prefetch items + customizations: Order.price walks both, so lists
-        # would otherwise fan out into N+1s. payment carries tax/total.
-        base = Order.objects.select_related("payment").prefetch_related(
-            "items__customizations"
-        )
+        base = Order.objects.select_related("payment").prefetch_related(*ORDER_PREFETCH)
         if self.action == "list":
             # The client Orders screen is ALWAYS the caller's own orders, even
             # for staff. Admins view everyone's orders via /api/admin/orders/;
@@ -88,13 +98,17 @@ class OrderViewSet(UserScopedQuerySetMixin, BaseModelViewSet):
         except ValidationError as e:
             return Response({"detail": " ".join(e.messages)}, status=400)
 
+        # The check above read an unlocked row; this is the one that decides.
+        if not cancel_unclaimed_order(order.pk):
+            return Response(
+                {"detail": "Order must be in 'ordered' status to cancel."}, status=400
+            )
+
         if order.payment and order.payment.stripe_setup_intent_id:
             cancel_stripe_setup_intent.apply_async(
                 args=[order.payment.stripe_setup_intent_id],
             )
 
-        order.order_status = "C"
-        order.save()
         return Response(
             {"detail": "Order cancelled successfully."},
             status=status.HTTP_200_OK,
@@ -152,6 +166,18 @@ class OrderViewSet(UserScopedQuerySetMixin, BaseModelViewSet):
         serializer.validated_data["user"] = self.request.user
         super().perform_create(serializer)
 
+    @transaction.atomic
+    def perform_update(self, serializer):
+        super().perform_update(serializer)
+        # Staff can cancel by editing the status directly.
+        if serializer.instance.order_status == "C":
+            reverse_order_redemptions([serializer.instance.pk])
+
+    @transaction.atomic
+    def perform_destroy(self, instance):
+        release_redemptions(instance.reward_redemptions.all())
+        super().perform_destroy(instance)
+
 
 # The refund action calls Stripe; a request-wide transaction would roll back
 # local state after the money already moved. RefundOrderService commits itself.
@@ -169,9 +195,7 @@ class AdminOrderViewSet(ReadOnlyModelViewSet):
     pagination_class = StandardResultsSetPagination
 
     def get_queryset(self):
-        qs = Order.objects.select_related("payment").prefetch_related(
-            "items__customizations"
-        )
+        qs = Order.objects.select_related("payment").prefetch_related(*ORDER_PREFETCH)
         status_filter = self.request.query_params.get("status")
         if status_filter:
             qs = qs.filter(order_status=status_filter)
@@ -222,6 +246,15 @@ class OrderItemViewSet(UserScopedQuerySetMixin, BaseModelViewSet):
         self.queryset = OrderItem.objects.filter(order_id=self.kwargs.get("order_pk"))
         return super().get_queryset()
 
+    @transaction.atomic
+    def perform_destroy(self, instance):
+        release_redemptions(
+            RewardRedemption.objects.filter(
+                Q(order_item=instance) | Q(order_customization__order_item=instance)
+            )
+        )
+        super().perform_destroy(instance)
+
     def get_parent_order(self):
         order_pk = self.kwargs.get("order_pk")
         order_viewset = OrderViewSet()
@@ -249,6 +282,11 @@ class OrderItemViewSet(UserScopedQuerySetMixin, BaseModelViewSet):
 
 class OrderCustomizationViewSet(TrackUserMixin, viewsets.ModelViewSet):
     serializer_class = OrderCustomizationSerializer
+
+    @transaction.atomic
+    def perform_destroy(self, instance):
+        release_redemptions(instance.reward_redemptions.all())
+        super().perform_destroy(instance)
 
     def get_parent_order(self):
         order_pk = self.kwargs.get("order_pk")

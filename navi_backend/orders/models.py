@@ -7,6 +7,7 @@ from django.core.validators import MinValueValidator
 from django.db import models
 from django.utils.translation import gettext_lazy as _
 
+from navi_backend.awards.choices import RedemptionStatus
 from navi_backend.core.models import AuditModel
 from navi_backend.core.models import SlugifiedModel
 from navi_backend.core.models import UUIDModel
@@ -80,17 +81,57 @@ class Order(
         return f"{self.user} (v{self.created_at})"
 
     @property
-    def price(self):
+    def subtotal(self):
+        """Sum of line prices before any reward discounts."""
         total = Decimal("0.00")
         if self.pk:
             for item in self.items.all():
                 total += item.price
         return total
 
+    @property
+    def discount_total(self):
+        """Reward discounts on this order (prefetch ``reward_redemptions``).
+
+        Every redemption counts, reversed ones included: reversing a redemption
+        refunds the points but never changes what the order cost.
+        """
+        if not self.pk:
+            return Decimal("0.00")
+        return sum(
+            (
+                redemption.discount_amount
+                for redemption in self.reward_redemptions.all()
+            ),
+            Decimal("0.00"),
+        )
+
+    @property
+    def price(self):
+        """What the customer pays. Hard floor at $0.00."""
+        return max(Decimal("0.00"), self.subtotal - self.discount_total)
+
+    @property
+    def is_covered_by_rewards(self):
+        """True when reward discounts bring the price to $0: nothing to charge.
+
+        Only redemptions that still hold the customer's points count, so an
+        order whose points were handed back is never given away. A $0 price on
+        its own (e.g. an order without items) is not enough either.
+        """
+        if self.price > 0:
+            return False
+        redemptions = list(self.reward_redemptions.all())
+        return bool(redemptions) and all(
+            redemption.status == RedemptionStatus.APPLIED for redemption in redemptions
+        )
+
     def is_dispatchable(self):
         if self.order_status != "O":
             msg = "Order must be in 'ordered' status to dispatch."
             raise ValidationError(msg)
+        if self.is_covered_by_rewards:
+            return
         if not self.payment:
             msg = "Order has no payment associated."
             raise ValidationError(msg)
@@ -104,8 +145,12 @@ class Order(
             raise ValidationError(msg)
 
     def clean(self):
-        if self.price and self.price < 0:
-            raise ValidationError({"price": _("Price cannot be negative.")})
+        # price itself can't go negative (it is floored); reject the state that
+        # would need the floor instead of silently hiding it.
+        if self.discount_total > self.subtotal:
+            raise ValidationError(
+                {"price": _("Reward discounts cannot exceed the order subtotal.")}
+            )
 
     def save(self, *args, **kwargs):
         return super().save(*args, **kwargs)

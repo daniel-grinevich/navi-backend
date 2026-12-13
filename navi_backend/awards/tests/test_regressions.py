@@ -142,7 +142,8 @@ def test_loyalty_dashboard_earned_awards_query_count(
     request = APIRequestFactory().get("/my/loyalty/")
     force_authenticate(request, user=user)
     # Was 1 + 2 per earned award (levels + level) before prefetching.
-    with django_assert_max_num_queries(14):
+    # Plus one for the next reward to aim for.
+    with django_assert_max_num_queries(15):
         response = MyLoyaltyView.as_view()(request)
 
     assert len(response.data["earned_awards"]) == 5

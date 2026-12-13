@@ -1,5 +1,10 @@
+from decimal import Decimal
+
 from rest_framework import serializers
 
+from navi_backend.awards.choices import PointsReason
+from navi_backend.awards.models import Reward
+from navi_backend.awards.models import RewardRedemption
 from navi_backend.core.api import BaseModelSerializer
 from navi_backend.core.api.mixins import ReadOnlyAuditMixin
 from navi_backend.devices.services.port_status import ensure_port_accepting_orders
@@ -13,6 +18,28 @@ from navi_backend.orders.qr import make_qr_token
 from navi_backend.orders.services import CreateOrderService
 from navi_backend.users.api.serializers import UserSerializer
 
+EARNED_POINT_REASONS = frozenset({PointsReason.ORDER, PointsReason.PROMOTION_BONUS})
+
+
+def reward_field():
+    """Optional reward to redeem on a line. Only honoured when placing an order."""
+    return serializers.PrimaryKeyRelatedField(
+        queryset=Reward.objects.filter(is_deleted=False),
+        required=False,
+        allow_null=True,
+        write_only=True,
+    )
+
+
+def reject_reward_outside_order_create(serializer, attrs):
+    # Nested under OrderSerializer the root is the order; used standalone (the
+    # item/customization endpoints) there is no checkout to redeem against.
+    if attrs.get("reward") and serializer.root is serializer:
+        raise serializers.ValidationError(
+            {"reward": "Rewards can only be applied when placing an order."}
+        )
+    return attrs
+
 
 class OrderCustomizationSerializer(BaseModelSerializer):
     order_item = serializers.PrimaryKeyRelatedField(
@@ -22,6 +49,7 @@ class OrderCustomizationSerializer(BaseModelSerializer):
     customization = serializers.PrimaryKeyRelatedField(
         queryset=Customization.objects.all()
     )
+    reward = reward_field()
 
     admin_permissions = []
     show_only_to_admin_fields = ()
@@ -33,7 +61,11 @@ class OrderCustomizationSerializer(BaseModelSerializer):
             "customization",
             "quantity",
             "unit_price",
+            "reward",
         ]
+
+    def validate(self, attrs):
+        return reject_reward_outside_order_create(self, super().validate(attrs))
 
 
 class OrderItemSerializer(ReadOnlyAuditMixin, serializers.ModelSerializer):
@@ -44,6 +76,7 @@ class OrderItemSerializer(ReadOnlyAuditMixin, serializers.ModelSerializer):
     # Only orderable items: archived/inactive/deleted ones keep a stored price
     # but must not be purchasable.
     menu_item = serializers.PrimaryKeyRelatedField(queryset=MenuItem.objects.active())
+    reward = reward_field()
 
     class Meta:
         model = OrderItem
@@ -53,12 +86,16 @@ class OrderItemSerializer(ReadOnlyAuditMixin, serializers.ModelSerializer):
             "customizations",
             "unit_price",
             "quantity",
+            "reward",
             "created_at",
             "created_by",
             "updated_at",
             "updated_by",
             "slug",
         ]
+
+    def validate(self, attrs):
+        return reject_reward_outside_order_create(self, super().validate(attrs))
 
 
 class MachineOrderCustomizationSerializer(serializers.ModelSerializer):
@@ -92,13 +129,37 @@ class RefundRequestSerializer(serializers.Serializer):
     reason = serializers.CharField(max_length=500)
 
 
+class OrderRedemptionSerializer(serializers.ModelSerializer):
+    reward_name = serializers.CharField(source="reward.name", read_only=True)
+
+    class Meta:
+        model = RewardRedemption
+        fields = [
+            "id",
+            "reward",
+            "reward_name",
+            "order_item",
+            "order_customization",
+            "points_spent",
+            "discount_amount",
+            "status",
+            "created_at",
+        ]
+        read_only_fields = fields
+
+
 class OrderSerializer(BaseModelSerializer):
     items = OrderItemSerializer(many=True, required=False)
     user = UserSerializer(read_only=True)
     qr_token = serializers.SerializerMethodField()
-    subtotal = serializers.SerializerMethodField()
+    subtotal = serializers.ReadOnlyField()
+    discount_total = serializers.ReadOnlyField()
+    redemptions = OrderRedemptionSerializer(
+        source="reward_redemptions", many=True, read_only=True
+    )
     tax = serializers.SerializerMethodField()
     total = serializers.SerializerMethodField()
+    points_earned = serializers.SerializerMethodField()
 
     show_only_to_admin_fields = ()
     # Status moves only through services (machine scan/complete, cancel,
@@ -114,6 +175,9 @@ class OrderSerializer(BaseModelSerializer):
             "navi_port",
             "price",
             "subtotal",
+            "discount_total",
+            "redemptions",
+            "points_earned",
             "tax",
             "total",
             "slug",
@@ -136,6 +200,10 @@ class OrderSerializer(BaseModelSerializer):
             if not navi_port:
                 raise serializers.ValidationError(
                     {"navi_port": "Choose a NaviPort location for this order."}
+                )
+            if not attrs.get("items"):
+                raise serializers.ValidationError(
+                    {"items": "Add at least one item to the order."}
                 )
             # Only new orders: an existing order keeps its place even if the
             # port is paused afterwards.
@@ -166,21 +234,30 @@ class OrderSerializer(BaseModelSerializer):
             return None
         return make_qr_token(obj)
 
-    def get_subtotal(self, obj):
-        """Pre-tax total of the order's items."""
-        return obj.price
-
     def get_tax(self, obj):
-        """Jurisdiction tax computed by Stripe Tax at order creation."""
+        """Sales tax, set when the card is charged at pickup."""
         if obj.payment:
             return obj.payment.tax_amount
-        return None
+        return Decimal("0.00") if obj.is_covered_by_rewards else None
 
     def get_total(self, obj):
-        """Amount actually authorized on the card: subtotal + tax."""
+        """Amount charged to the card at pickup: discounted price + tax."""
         if obj.payment:
             return obj.payment.total_amount
-        return None
+        return Decimal("0.00") if obj.is_covered_by_rewards else None
+
+    def get_points_earned(self, obj) -> int:
+        """Base + promotion points granted for this order.
+
+        0 until completed, and again once refunded. Reads the prefetched
+        ``points_transactions`` so lists stay flat.
+        """
+        entries = obj.points_transactions.all()
+        if any(entry.reason == PointsReason.ORDER_REVERSAL for entry in entries):
+            return 0
+        return sum(
+            entry.points for entry in entries if entry.reason in EARNED_POINT_REASONS
+        )
 
     def create(self, validated_data):
         service = CreateOrderService(
