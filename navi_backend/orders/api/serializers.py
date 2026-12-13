@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 from rest_framework import serializers
 
 from navi_backend.awards.choices import PointsReason
@@ -199,6 +201,10 @@ class OrderSerializer(BaseModelSerializer):
                 raise serializers.ValidationError(
                     {"navi_port": "Choose a NaviPort location for this order."}
                 )
+            if not attrs.get("items"):
+                raise serializers.ValidationError(
+                    {"items": "Add at least one item to the order."}
+                )
             # Only new orders: an existing order keeps its place even if the
             # port is paused afterwards.
             ensure_port_accepting_orders(navi_port)
@@ -229,26 +235,28 @@ class OrderSerializer(BaseModelSerializer):
         return make_qr_token(obj)
 
     def get_tax(self, obj):
-        """Jurisdiction tax computed by Stripe Tax at order creation."""
+        """Sales tax, set when the card is charged at pickup."""
         if obj.payment:
             return obj.payment.tax_amount
-        return None
+        return Decimal("0.00") if obj.is_covered_by_rewards else None
 
     def get_total(self, obj):
-        """Amount actually authorized on the card: subtotal + tax."""
+        """Amount charged to the card at pickup: discounted price + tax."""
         if obj.payment:
             return obj.payment.total_amount
-        return None
+        return Decimal("0.00") if obj.is_covered_by_rewards else None
 
     def get_points_earned(self, obj) -> int:
-        """Base + promotion points granted for this order (0 until completed).
+        """Base + promotion points granted for this order.
 
-        Reads the prefetched ``points_transactions`` so lists stay flat.
+        0 until completed, and again once refunded. Reads the prefetched
+        ``points_transactions`` so lists stay flat.
         """
+        entries = obj.points_transactions.all()
+        if any(entry.reason == PointsReason.ORDER_REVERSAL for entry in entries):
+            return 0
         return sum(
-            entry.points
-            for entry in obj.points_transactions.all()
-            if entry.reason in EARNED_POINT_REASONS
+            entry.points for entry in entries if entry.reason in EARNED_POINT_REASONS
         )
 
     def create(self, validated_data):

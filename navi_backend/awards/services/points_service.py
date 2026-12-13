@@ -14,6 +14,9 @@ from decimal import Decimal
 from django.db import IntegrityError
 from django.db import transaction
 from django.db.models import F
+from django.db.models import Q
+from django.db.models import Sum
+from django.db.models.functions import Greatest
 from django.utils import timezone
 
 from navi_backend.awards.models import Award
@@ -128,12 +131,9 @@ def adjust_points(loyalty, points, *, note, staff_user):
     return entry
 
 
-def recompute_tier(loyalty):
-    """Set the user's tier to the highest one their lifetime points qualify for.
-
-    Returns the new :class:`Tier` if the user was upgraded, else ``None``.
-    """
-    tier = (
+def _qualifying_tier(loyalty):
+    """The highest active tier the user's lifetime points qualify for, or None."""
+    return (
         Tier.objects.filter(
             threshold_points__lte=loyalty.lifetime_points,
             status=Tier.Status.ACTIVE,
@@ -142,6 +142,14 @@ def recompute_tier(loyalty):
         .order_by("-threshold_points", "-rank")
         .first()
     )
+
+
+def recompute_tier(loyalty):
+    """Set the user's tier to the highest one their lifetime points qualify for.
+
+    Returns the new :class:`Tier` if the user was upgraded, else ``None``.
+    """
+    tier = _qualifying_tier(loyalty)
     if tier is None or tier.id == loyalty.current_tier_id:
         return None
 
@@ -149,6 +157,15 @@ def recompute_tier(loyalty):
     loyalty.save(update_fields=["current_tier", "updated_at"])
     _notify_tier(loyalty, tier)
     return tier
+
+
+def _drop_unearned_tier(loyalty):
+    """Quietly undo a tier that only a refunded order's points had reached."""
+    current = loyalty.current_tier
+    if current is None or current.threshold_points <= loyalty.lifetime_points:
+        return
+    loyalty.current_tier = _qualifying_tier(loyalty)
+    loyalty.save(update_fields=["current_tier", "updated_at"])
 
 
 def evaluate_awards(loyalty):
@@ -273,9 +290,11 @@ def process_order(order):
 
     Idempotent: if the order has already produced an ``ORDER`` ledger entry the
     call is a no-op (a unique constraint backs this up against races).
-    Orders without a user, or placed by a guest account, are skipped.
+    Orders without a user are skipped. Guests earn too (they keep the points
+    if they sign up) but can't redeem until they have a full account. Refunded
+    or cancelled orders earn nothing.
     """
-    if order.user_id is None or order.user.is_guest:
+    if order.user_id is None:
         return None
 
     # Lock the user's loyalty row first: it serializes concurrent completions
@@ -289,6 +308,9 @@ def process_order(order):
     ).exists()
     if already_processed:
         logger.info("awards_order_already_processed", order_id=order.id)
+        return None
+    if _is_refunded(order):
+        logger.info("awards_order_refunded", order_id=order.id)
         return None
 
     settings = LoyaltySettings.load()
@@ -341,6 +363,60 @@ def process_order(order):
         "awards": newly_earned,
         "tier": new_tier,
     }
+
+
+def _is_refunded(order):
+    """Read fresh, under the loyalty lock: the refund may have just landed."""
+    return (
+        type(order)
+        .objects.filter(pk=order.pk)
+        .filter(Q(order_status="C") | Q(payment__status="refunded"))
+        .exists()
+    )
+
+
+@transaction.atomic
+def reverse_order_points(order):
+    """Take back what a refunded order earned. Idempotent.
+
+    Removes its base and promotion points plus its share of the lifetime
+    counters. The balance stops at zero if the customer already spent some.
+    Badges (and their bonuses) that were already earned are kept.
+    """
+    if order.user_id is None:
+        return None
+
+    # Same lock as process_order, so an order can't earn while being reversed.
+    loyalty = UserLoyalty.for_user_locked(order.user)
+    entries = PointsTransaction.objects.filter(order=order)
+    was_processed = entries.filter(reason=PointsReason.ORDER).exists()
+    if not was_processed or entries.filter(reason=PointsReason.ORDER_REVERSAL).exists():
+        return None
+
+    earned = entries.filter(
+        reason__in=(PointsReason.ORDER, PointsReason.PROMOTION_BONUS)
+    ).aggregate(total=Sum("points"))["total"]
+    UserLoyalty.objects.filter(pk=loyalty.pk).update(
+        lifetime_points=Greatest(F("lifetime_points") - earned, 0),
+        orders_completed=Greatest(F("orders_completed") - 1, 0),
+        total_spent=Greatest(F("total_spent") - order.price, Decimal("0.00")),
+    )
+    taken = min(earned, loyalty.balance_points)
+    note = "Order refunded"
+    if taken < earned:
+        note = f"Order refunded ({earned} earned, {earned - taken} already spent)"
+    entry = record_points(
+        loyalty,
+        -taken,
+        PointsReason.ORDER_REVERSAL,
+        order=order,
+        note=note,
+        touch_activity=False,
+    )
+    loyalty.refresh_from_db()
+    invalidate_user_metrics(order.user_id)
+    _drop_unearned_tier(loyalty)
+    return entry
 
 
 def _should_notify(loyalty):

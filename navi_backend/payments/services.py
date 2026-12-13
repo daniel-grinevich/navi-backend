@@ -73,7 +73,12 @@ class StripePaymentService:
         PaymentIntent is already recorded, and the Stripe call carries a fixed
         idempotency key so a retry after a timeout/lost response gets the
         original PaymentIntent back instead of creating a second charge.
+        Orders fully covered by rewards have nothing to charge and are skipped.
         """
+        if order.is_covered_by_rewards:
+            logger.info("order_charge_skipped_covered_by_rewards", order_id=order.id)
+            return None
+
         payment = order.payment
         if payment is None:
             msg = "Order has no payment to charge."
@@ -416,7 +421,10 @@ class StripePaymentService:
         A full refund marks the payment refunded; a partial one only records
         the refunded amount. Order status is left alone -- a dashboard refund
         is a money decision, not a statement about whether the drink was made.
+        Points follow the money, so a full refund settles them too.
         """
+        from navi_backend.orders.models import Order  # noqa: PLC0415
+
         payment_intent_id = charge.get("payment_intent")
         if not payment_intent_id:
             return
@@ -441,6 +449,15 @@ class StripePaymentService:
             amount_refunded=payment.amount_refunded,
             fully_refunded=bool(charge.get("refunded")),
         )
+        if charge.get("refunded"):
+            # Local import: awards services import orders -> payments.
+            from navi_backend.awards.services.refund_service import (  # noqa: PLC0415
+                settle_refunded_order,
+            )
+
+            order = Order.objects.filter(payment=payment).first()
+            if order is not None:
+                settle_refunded_order(order)
 
     @staticmethod
     def get_or_create_stripe_customer(user):

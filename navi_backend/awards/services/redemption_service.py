@@ -145,8 +145,8 @@ def _waive_small_leftover(order, redemptions):
 def reverse_redemption(redemption, *, created_by=None, note=""):
     """Give a redemption's points back. Returns False if already reversed.
 
-    The order's discount is left untouched: the price was already authorized,
-    so a reversal only refunds points. Lifetime points are not increased.
+    The order's discount is left untouched: a reversal only refunds points.
+    Lifetime points are not increased.
     """
     with transaction.atomic():
         # Compare-and-swap on status: the idempotency lock against a concurrent
@@ -190,3 +190,19 @@ def reverse_order_redemptions(order_ids, *, created_by=None):
             if reverse_redemption(redemption, created_by=created_by, note=note):
                 reversed_count += 1
     return reversed_count
+
+
+def release_redemptions(redemptions):
+    """Return the points behind ``redemptions`` whose rows are about to be deleted.
+
+    Deleting an order or line cascades to its redemptions, which would leave
+    nothing to reverse later. Completed orders are skipped: the customer got
+    the drink they spent those points on.
+    """
+    pending = (
+        redemptions.filter(status=RedemptionStatus.APPLIED)
+        .exclude(order__order_status="D")
+        .select_related("order", "reward")
+    )
+    for redemption in pending:
+        reverse_redemption(redemption, note=f"Order deleted: {redemption.reward.name}")

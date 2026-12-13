@@ -29,7 +29,7 @@ SCHEDULE_FIELDSET: Any = (
         "fields": ("starts_at", "ends_at", "days_of_week", "start_time", "end_time"),
         "description": (
             "All optional; leave blank for always on. Days are ISO weekdays "
-            "(1 = Monday … 7 = Sunday). Times use the server time zone."
+            "(1 = Monday … 7 = Sunday). Days and times are in UTC, not local time."
         ),
     },
 )
@@ -325,6 +325,13 @@ class RewardRedemptionAdmin(admin.ModelAdmin):
 
     def has_change_permission(self, request, obj=None):
         return False
+
+    def has_delete_permission(self, request, obj=None):
+        # Order prices are computed from these rows, so they can't be deleted
+        # here or along with an order. Deleting a whole customer still works.
+        match = request.resolver_match
+        deleting_user = bool(match and (match.url_name or "").startswith("users_user_"))
+        return deleting_user and super().has_delete_permission(request, obj)
 
 
 @admin.register(UserLoyalty)

@@ -1,10 +1,15 @@
 """Staff-only rewards admin API (backs the admin frontend)."""
 
+from datetime import UTC
+from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
+from django.contrib import admin
 from django.db import connection
+from django.test import RequestFactory
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -37,6 +42,11 @@ ADMIN_URLS = [REWARDS_URL, PROMOTIONS_URL, REDEMPTIONS_URL, ACCOUNTS_URL]
 @pytest.fixture
 def staff(db):
     return UserFactory(is_staff=True)
+
+
+@pytest.fixture
+def admin_superuser(db):
+    return UserFactory(is_staff=True, is_superuser=True)
 
 
 @pytest.fixture
@@ -263,6 +273,77 @@ class TestAdminRewards:
         assert resp.data["count"] == 4
         assert len(four_rows) == len(one_row)
 
+    @pytest.mark.parametrize("deleted", [False, True])
+    def test_name_with_a_clashing_slug_is_a_400(self, staff_client, deleted):
+        RewardFactory(
+            name="Free latte", slug="free-latte", is_deleted=deleted, status="I"
+        )
+
+        resp = staff_client.post(
+            "/api/admin/rewards/",
+            {
+                "name": "Free Latte!",
+                "points_cost": 100,
+                "max_value": "5.00",
+                "menu_item": str(MenuItemFactory().id),
+            },
+            format="json",
+        )
+
+        assert resp.status_code == 400
+        assert "name" in _errors(resp)
+
+    def test_name_without_a_usable_slug_is_a_400(self, staff_client):
+        resp = staff_client.post(
+            "/api/admin/rewards/",
+            {
+                "name": "抹茶",
+                "points_cost": 100,
+                "max_value": "5.00",
+                "menu_item": str(MenuItemFactory().id),
+            },
+            format="json",
+        )
+
+        assert resp.status_code == 400
+        assert "name" in _errors(resp)
+
+    def test_deleting_a_menu_item_in_use_is_a_409(self, staff_client):
+        reward = RewardFactory()
+        reward.soft_delete(user_agent="")
+
+        resp = staff_client.delete(f"/api/menu-items/{reward.menu_item_id}/")
+
+        assert resp.status_code == 409
+        reward.menu_item.refresh_from_db()
+
+
+class TestLoyaltySettings:
+    def test_expiry_days_are_capped(self, staff_client):
+        resp = staff_client.patch(
+            "/api/loyalty-settings/", {"points_expiry_days": 9_999_999}, format="json"
+        )
+
+        assert resp.status_code == 400
+        assert "points_expiry_days" in _errors(resp)
+
+
+class TestRedemptionDjangoAdmin:
+    def _can_delete(self, staff, url_name):
+        request = RequestFactory().post("/")
+        request.user = staff
+        request.resolver_match = SimpleNamespace(url_name=url_name)  # type: ignore[assignment]
+        return admin.site.get_model_admin(RewardRedemption).has_delete_permission(
+            request
+        )
+
+    def test_only_deletable_along_with_the_customer(self, admin_superuser):
+        assert not self._can_delete(
+            admin_superuser, "awards_rewardredemption_changelist"
+        )
+        assert not self._can_delete(admin_superuser, "orders_order_delete")
+        assert self._can_delete(admin_superuser, "users_user_delete")
+
 
 class TestAdminPromotions:
     def test_create_scheduled_order_wide_multiplier(self, staff_client):
@@ -377,6 +458,40 @@ class TestAdminRedemptions:
         assert (
             _ids(staff_client.get(REDEMPTIONS_URL, {"reward": "not-a-uuid"})) == set()
         )
+
+    def test_created_before_includes_that_whole_day(self, staff_client, user):
+        redemption = _redemption(user, RewardFactory())
+        RewardRedemption.objects.filter(pk=redemption.pk).update(
+            created_at=datetime(2026, 10, 1, 18, 30, tzinfo=UTC)
+        )
+
+        def found(day):
+            url = "/api/admin/redemptions/"
+            params = {"created_after": day, "created_before": day}
+            return _ids(staff_client.get(url, params))
+
+        assert found("2026-10-01") == {str(redemption.id)}
+        assert found("2026-09-30") == set()
+
+    @pytest.mark.parametrize(
+        "params", [{"user": "abc"}, {"user": "-1"}, {"reward": "abc"}]
+    )
+    def test_malformed_ids_match_nothing(self, staff_client, user, params):
+        _redemption(user, RewardFactory())
+
+        resp = staff_client.get("/api/admin/redemptions/", params)
+
+        assert resp.status_code == 200
+        assert _ids(resp) == set()
+
+    def test_impossible_date_is_ignored(self, staff_client, user):
+        redemption = _redemption(user, RewardFactory())
+
+        resp = staff_client.get(
+            "/api/admin/redemptions/", {"created_after": "2026-02-31"}
+        )
+
+        assert _ids(resp) == {str(redemption.id)}
 
     def test_reverse_refunds_points_once(self, staff_client, staff, user):
         UserLoyaltyFactory(user=user, balance_points=0)

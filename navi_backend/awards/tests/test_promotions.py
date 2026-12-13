@@ -14,6 +14,7 @@ from navi_backend.awards.models import PromotionEffect
 from navi_backend.awards.models import PromotionScope
 from navi_backend.awards.models import UserLoyalty
 from navi_backend.awards.services import points_service
+from navi_backend.awards.services.promotions import lock_in_promotions
 from navi_backend.awards.services.promotions import promotion_bonuses
 from navi_backend.awards.services.redemption_service import apply_redemptions
 from navi_backend.menu.tests.factories import CustomizationFactory
@@ -41,6 +42,7 @@ def _order(user, created_at=TUESDAY_3PM):
     order = OrderFactory(user=user, order_status="O", payment=None)
     Order.objects.filter(pk=order.pk).update(created_at=created_at)
     order.refresh_from_db()
+    lock_in_promotions(order)  # what checkout does
     return order
 
 
@@ -119,6 +121,14 @@ class TestScopesAndStacking:
         _line(order, MenuItemFactory(), "5.00")
 
         assert _bonuses(order, loyalty_settings) == {"double points day": 15}
+
+    def test_multiplier_does_not_round_down_per_line(self, user, loyalty_settings):
+        PromotionFactory(name="double points day")
+        order = _order(user)
+        _line(order, MenuItemFactory(), "4.50")
+        _line(order, MenuItemFactory(), "4.50")
+
+        assert _bonuses(order, loyalty_settings) == {"double points day": 9}
 
     def test_fixed_bonuses_stack_per_unit(self, user, loyalty_settings):
         latte = MenuItemFactory()
@@ -226,8 +236,45 @@ class TestOrderWidePromotions:
 
         assert _bonuses(first, loyalty_settings) == {"welcome": 50}
 
-        OrderFactory(user=user, order_status="D", payment=None)
+        _complete(_order(user, TUESDAY_3PM - timedelta(days=1)))
         assert _bonuses(first, loyalty_settings) == {}
+
+    @pytest.mark.parametrize("earlier_is_processed_first", [True, False])
+    def test_first_order_bonus_is_paid_once_for_close_orders(
+        self, user, loyalty_settings, earlier_is_processed_first
+    ):
+        PromotionFactory(
+            name="welcome", bonus_points=50, first_order_only=True, **FIXED
+        )
+        earlier = _order(user)
+        later = _order(user, TUESDAY_3PM + timedelta(minutes=1))
+        for order in (earlier, later):
+            _line(order, MenuItemFactory(), "10.00")
+            _complete(order)
+
+        queue = [earlier, later] if earlier_is_processed_first else [later, earlier]
+        for order in queue:
+            points_service.process_order(order)
+
+        bonus = PointsTransaction.objects.get(reason=PointsReason.PROMOTION_BONUS)
+        assert bonus.order == earlier
+
+    def test_first_order_bonus_when_the_later_order_finishes_first(
+        self, user, loyalty_settings
+    ):
+        PromotionFactory(
+            name="welcome", bonus_points=50, first_order_only=True, **FIXED
+        )
+        earlier = _order(user)
+        later = _order(user, TUESDAY_3PM + timedelta(minutes=1))
+        for order in (earlier, later):
+            _line(order, MenuItemFactory(), "10.00")
+
+        points_service.process_order(_complete(later))
+        points_service.process_order(_complete(earlier))
+
+        bonus = PointsTransaction.objects.get(reason=PointsReason.PROMOTION_BONUS)
+        assert bonus.order == later
 
 
 class TestSchedules:
@@ -285,6 +332,27 @@ class TestSchedules:
 
         assert _bonuses(order, loyalty_settings) == {"happy hour": 10}
 
+    def test_archiving_keeps_the_bonus_for_orders_already_placed(
+        self, user, loyalty_settings
+    ):
+        promotion = PromotionFactory(name="double points")
+        order = _order(user)
+        _line(order, MenuItemFactory(), "10.00")
+
+        promotion.archive()
+
+        assert _bonuses(order, loyalty_settings) == {"double points": 10}
+        assert promotion_bonuses(_order(user), loyalty_settings) == []
+
+    def test_new_promotion_does_not_reach_back_to_placed_orders(
+        self, user, loyalty_settings
+    ):
+        order = _order(user)
+        _line(order, MenuItemFactory(), "10.00")
+        PromotionFactory()
+
+        assert _bonuses(order, loyalty_settings) == {}
+
 
 class TestProcessOrderWithPromotions:
     def test_records_a_bonus_entry_per_promotion(self, user, loyalty_settings):
@@ -319,14 +387,15 @@ class TestProcessOrderWithPromotions:
         assert PointsTransaction.objects.filter(order=order).count() == 2
         assert UserLoyalty.for_user(user).lifetime_points == 20
 
-    def test_guest_orders_earn_nothing(self, loyalty_settings):
+    def test_guest_orders_earn_points(self, loyalty_settings):
         guest = UserFactory(is_guest=True)
         PromotionFactory()
         order = _order(guest)
         _line(order, MenuItemFactory(), "10.00")
 
-        assert points_service.process_order(_complete(order)) is None
-        assert not PointsTransaction.objects.exists()
+        points_service.process_order(_complete(order))
+
+        assert UserLoyalty.for_user(guest).balance_points == 20
 
     def test_fully_redeemed_order_is_still_marked_processed(
         self, user, loyalty_settings

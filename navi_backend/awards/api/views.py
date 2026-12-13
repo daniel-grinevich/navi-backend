@@ -24,8 +24,8 @@ from navi_backend.awards.models import UserAward
 from navi_backend.awards.models import UserLoyalty
 from navi_backend.awards.services.exceptions import InsufficientPointsError
 from navi_backend.awards.services.points_service import adjust_points
-from navi_backend.awards.services.redemption_service import reverse_redemption
 from navi_backend.awards.services.progress_service import achievement_progress
+from navi_backend.awards.services.redemption_service import reverse_redemption
 from navi_backend.awards.services.rules import metric_value
 from navi_backend.core.api import BaseModelViewSet
 from navi_backend.core.api.mixins.track_user_mixin import TrackUserMixin

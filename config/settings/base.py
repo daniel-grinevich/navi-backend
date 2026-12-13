@@ -98,6 +98,10 @@ CELERY_BEAT_SCHEDULE = {
         "task": "navi_backend.awards.tasks.expire_inactive_points_task",
         "schedule": crontab(hour="3", minute="15"),
     },
+    "cancel-abandoned-reward-orders": {
+        "task": "navi_backend.orders.tasks.cancel_abandoned_reward_orders_task",
+        "schedule": crontab(minute="*/10"),
+    },
     "refresh-effective-tax-rates": {
         "task": "navi_backend.payments.tasks.refresh_effective_tax_rates",
         # Nightly at 03:00; jurisdiction rates change rarely, so daily is ample.
@@ -108,6 +112,8 @@ CELERY_BEAT_SCHEDULE = {
         "schedule": crontab(hour="3", minute="30"),
     },
 }
+# How long an order may hold reward points while the customer has no card saved.
+ABANDONED_REWARD_ORDER_MINUTES = env.int("ABANDONED_REWARD_ORDER_MINUTES", default=30)
 # How long the device event log (connects, claims, brews, ...) is kept.
 DEVICE_EVENT_RETENTION_DAYS = env.int("DEVICE_EVENT_RETENTION_DAYS", default=30)
 

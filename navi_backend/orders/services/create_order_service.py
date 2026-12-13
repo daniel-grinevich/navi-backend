@@ -6,6 +6,7 @@ from django.db import transaction
 from rest_framework.exceptions import ValidationError
 
 from navi_backend.awards.services.exceptions import RedemptionError
+from navi_backend.awards.services.promotions import lock_in_promotions
 from navi_backend.awards.services.redemption_service import apply_redemptions
 from navi_backend.core.base_service import BaseService
 from navi_backend.core.logging import get_logger
@@ -26,6 +27,7 @@ class CreateOrderService(BaseService):
             self.save_order,
             self.save_order_items,
             self.apply_rewards,
+            self.lock_in_promotions,
             self.create_setup_intent,
         ]
         super().__init__(**kwargs)
@@ -46,6 +48,8 @@ class CreateOrderService(BaseService):
         request_context = self.kwargs.get("context", {})
 
         ctx["order_items_data"] = validated_data.pop("items", [])
+        if not ctx["order_items_data"]:
+            raise ValidationError({"items": ["Add at least one item to the order."]})
         ctx["reward_requests"] = []
         request_user = validated_data.get("user") or request_context["request"].user
         ctx["tracking_user"] = validated_data.get("created_by") or request_user
@@ -191,6 +195,10 @@ class CreateOrderService(BaseService):
             raise ValidationError({"rewards": [str(e)]}) from e
         return ctx
 
+    def lock_in_promotions(self, ctx):
+        lock_in_promotions(ctx["order"])
+        return ctx
+
     def create_setup_intent(self, ctx):
         order = ctx["order"]
 
@@ -199,8 +207,8 @@ class CreateOrderService(BaseService):
             raise ValidationError({"price": ["Order total cannot be negative."]})
 
         total = order.price
-        if total == 0:
-            # Fully covered by rewards: nothing to authorize or capture.
+        if order.is_covered_by_rewards:
+            # Nothing to charge at pickup, so no card is needed.
             order._stripe_client_secret = None  # NOQA: SLF001
             ctx["order"] = order
             return ctx

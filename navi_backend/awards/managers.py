@@ -46,16 +46,26 @@ def _is_uuid(value):
     return True
 
 
+def _parse_or_none(parse, value):
+    """Run a Django date parser, treating impossible dates as unparseable."""
+    try:
+        return parse(value)
+    except ValueError:
+        return None
+
+
 def _parse_moment(value, *, end_of_day=False):
     """Parse an ISO datetime or date query param into an aware datetime."""
     if not value:
         return None
-    moment = parse_datetime(value)
-    if moment is None:
-        day = parse_date(value)
-        if day is None:
-            return None
+    # Date first: parse_datetime also accepts a bare date, as its midnight.
+    day = _parse_or_none(parse_date, value)
+    if day is not None:
         moment = datetime.combine(day, time.max if end_of_day else time.min)
+    else:
+        moment = _parse_or_none(parse_datetime, value)
+        if moment is None:
+            return None
     if timezone.is_naive(moment):
         moment = timezone.make_aware(moment)
     return moment
@@ -67,8 +77,8 @@ class ScheduledQuerySet(models.QuerySet):
     def live(self, at=None):
         """Rows on offer at ``at`` (default: now), evaluated entirely in SQL.
 
-        Days of week and times of day are interpreted in the project's local
-        ``TIME_ZONE`` (a "2-5pm Tuesday" deal means 2-5pm Tuesday in-store).
+        Days of week and times of day are in the project ``TIME_ZONE`` (UTC),
+        not the store's local time.
         """
         local = timezone.localtime(at or timezone.now())
         weekday = local.isoweekday()
@@ -165,7 +175,8 @@ class RewardRedemptionQuerySet(models.QuerySet):
             value = params.get(param)
             if not value:
                 continue
-            if param != "user" and not _is_uuid(value):
+            valid = value.isdecimal() if param == "user" else _is_uuid(value)
+            if not valid:
                 # A malformed id can't match anything; don't 500 on it.
                 return self.none()
             qs = qs.filter(**{field: value})

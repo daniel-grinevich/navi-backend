@@ -1,26 +1,40 @@
 """Bonus points from scheduled promotions for a completed order.
 
-Pure calculation: :func:`promotion_bonuses` says what each live promotion is
-worth for an order and never writes. ``points_service.process_order`` records
+:func:`lock_in_promotions` saves which promotions are live at checkout.
+:func:`promotion_bonuses` says what each of them is worth for the completed
+order and never writes. ``points_service.process_order`` records
 the results as ``PROMOTION_BONUS`` ledger entries.
 """
 
 from decimal import Decimal
 
+from navi_backend.awards.choices import PointsReason
 from navi_backend.awards.choices import PromotionEffect
 from navi_backend.awards.choices import PromotionScope
 from navi_backend.awards.models import LoyaltySettings
+from navi_backend.awards.models import OrderPromotion
+from navi_backend.awards.models import PointsTransaction
 from navi_backend.awards.models import Promotion
 from navi_backend.awards.models import RewardRedemption
 
 ZERO = Decimal("0.00")
 
 
-def promotion_bonuses(order, settings=None):
-    """Return ``[(promotion, points), ...]`` for every live promotion that pays out.
+def lock_in_promotions(order):
+    """Remember which promotions are live for a freshly placed ``order``."""
+    OrderPromotion.objects.bulk_create(
+        [
+            OrderPromotion(order=order, promotion=promotion)
+            for promotion in Promotion.objects.live(order.created_at)
+        ]
+    )
 
-    Promotions are evaluated at ``order.created_at``: a "2-5pm" deal counts when
-    the customer ordered, not when the machine finished the drink.
+
+def promotion_bonuses(order, settings=None):
+    """Return ``[(promotion, points), ...]`` for every promotion that pays out.
+
+    Only promotions locked in at checkout count: a "2-5pm" deal applies when the
+    customer ordered, not when the machine finished the drink.
 
     * A line's points come from what the customer actually paid for it (after
       reward discounts) x ``points_per_dollar``.
@@ -28,13 +42,14 @@ def promotion_bonuses(order, settings=None):
       among its item/category/customization promotions and any eligible
       order-wide one. The extra ``(multiplier - 1) x line points`` is credited
       to that promotion.
+      Fractions are kept per line and rounded down once per promotion.
     * Fixed item/category/customization bonuses stack, per unit paid for.
     * Fixed order-wide bonuses are added once.
     """
     if order.user_id is None:
         return []
 
-    promotions = list(Promotion.objects.live(order.created_at))
+    promotions = list(Promotion.objects.filter(orders_placed__order=order))
     if not promotions:
         return []
 
@@ -48,7 +63,7 @@ def promotion_bonuses(order, settings=None):
     per_line = [p for p in promotions if p.scope != PromotionScope.ORDER]
     discounts = _discounts_by_line(order)
 
-    totals: dict[object, tuple[Promotion, int]] = {}
+    totals: dict[object, tuple[Promotion, Decimal]] = {}
     items = order.items.select_related("menu_item").prefetch_related("customizations")
     for item in items:
         _add_line_bonuses(item, per_line, order_wide, rate, discounts, totals)
@@ -57,7 +72,11 @@ def promotion_bonuses(order, settings=None):
         if promotion.effect == PromotionEffect.FIXED:
             _credit(totals, promotion, promotion.bonus_points)
 
-    return [(promotion, points) for promotion, points in totals.values() if points > 0]
+    return [
+        (promotion, int(points))
+        for promotion, points in totals.values()
+        if int(points) > 0
+    ]
 
 
 def _add_line_bonuses(item, per_line, order_wide, rate, discounts, totals):  # noqa: PLR0913
@@ -75,15 +94,14 @@ def _add_line_bonuses(item, per_line, order_wide, rate, discounts, totals):  # n
         promotion for promotion in per_line if promotion.matches_order_item(item)
     ]
 
-    line_points = int(paid * rate)
     multipliers = [
         promotion
         for promotion in (*matching, *order_wide)
         if promotion.effect == PromotionEffect.MULTIPLIER
     ]
-    if multipliers and line_points:
+    if multipliers:
         best = max(multipliers, key=lambda promotion: promotion.multiplier)
-        _credit(totals, best, int(line_points * (best.multiplier - 1)))
+        _credit(totals, best, paid * rate * (best.multiplier - 1))
 
     for promotion in matching:
         if promotion.effect != PromotionEffect.FIXED:
@@ -128,15 +146,37 @@ def _order_promotion_applies(promotion, order):
         and order.price < promotion.min_order_total
     ):
         return False
-    return not (promotion.first_order_only and _has_other_completed_order(order))
+    return not promotion.first_order_only or _is_first_order(order)
 
 
-def _has_other_completed_order(order):
+def _is_first_order(order):
+    """Whether ``order`` is the one that gets the customer's first-order bonus.
+
+    It is unless an earlier order was completed, or another order already took
+    the bonus. Checking both keeps it to exactly one order, whichever of two
+    close orders is processed first.
+    """
     # type(order) avoids importing orders.models into the awards services.
-    return (
+    earlier_completed = (
         type(order)
-        .objects.filter(user_id=order.user_id, order_status="D")
+        .objects.filter(
+            user_id=order.user_id,
+            order_status="D",
+            is_test=False,
+            created_at__lt=order.created_at,
+        )
         .exclude(pk=order.pk)
+    )
+    if earlier_completed.exists():
+        return False
+    return (
+        not PointsTransaction.objects.filter(
+            user_id=order.user_id,
+            reason=PointsReason.PROMOTION_BONUS,
+            promotion__first_order_only=True,
+        )
+        .exclude(order=order)
+        .exclude(order__order_status="C")
         .exists()
     )
 
@@ -144,5 +184,5 @@ def _has_other_completed_order(order):
 def _credit(totals, promotion, points):
     if points <= 0:
         return
-    _, current = totals.get(promotion.pk, (promotion, 0))
+    _, current = totals.get(promotion.pk, (promotion, ZERO))
     totals[promotion.pk] = (promotion, current + points)

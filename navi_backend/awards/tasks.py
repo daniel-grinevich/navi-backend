@@ -63,7 +63,7 @@ def expire_inactive_points_task(self):
     expired account has nothing left to expire.
     """
     expired = expire_inactive_points()
-    logger.info("Expired points for %s inactive loyalty account(s)", expired)
+    logger.info("inactive_points_expired", accounts=expired)
     return expired
 
 

@@ -29,6 +29,7 @@ __all__ = [
     "Award",
     "AwardLevel",
     "LoyaltySettings",
+    "OrderPromotion",
     "PointsReason",
     "PointsTransaction",
     "Promotion",
@@ -92,6 +93,7 @@ class LoyaltySettings(models.Model):
             "Spendable points expire after this many days without any points "
             "activity. 0 means points never expire."
         ),
+        validators=[MaxValueValidator(3650)],
     )
     notifications_enabled = models.BooleanField(
         _("notifications enabled"),
@@ -427,6 +429,11 @@ class PointsTransaction(UUIDModel):
                 condition=Q(reason=PointsReason.REDEMPTION_REVERSAL),
                 name="unique_reversal_per_redemption",
             ),
+            models.UniqueConstraint(
+                fields=["order"],
+                condition=Q(reason=PointsReason.ORDER_REVERSAL),
+                name="unique_points_reversal_per_order",
+            ),
         ]
 
     def __str__(self):
@@ -478,7 +485,8 @@ class ScheduleFields(models.Model):
     """When a Promotion or Reward is on offer.
 
     Every field is optional; leave them all blank for "always on" (still gated
-    by ``status``/``is_deleted``). Days and times use the project ``TIME_ZONE``.
+    by ``status``/``is_deleted``). Days and times are in UTC, like the rest of
+    the project (a 2-5pm US Eastern winter deal is entered as 19:00-22:00).
     """
 
     starts_at = models.DateTimeField(
@@ -500,20 +508,23 @@ class ScheduleFields(models.Model):
         default=list,
         blank=True,
         help_text=_(
-            "ISO weekdays it runs on (1 = Monday … 7 = Sunday). Blank = every day."
+            "ISO weekdays it runs on, in UTC (1 = Monday … 7 = Sunday). "
+            "Blank = every day."
         ),
     )
     start_time = models.TimeField(
         _("daily start time"),
         null=True,
         blank=True,
-        help_text=_("Available from this time each day. Blank = from midnight."),
+        help_text=_("Available from this time (UTC) each day. Blank = from midnight."),
     )
     end_time = models.TimeField(
         _("daily end time"),
         null=True,
         blank=True,
-        help_text=_("Available until this time each day. Blank = until midnight."),
+        help_text=_(
+            "Available until this time (UTC) each day. Blank = until midnight."
+        ),
     )
 
     class Meta:
@@ -736,6 +747,37 @@ class Promotion(UUIDModel, NamedModel, SlugifiedModel, AuditModel, ScheduleField
                 for oc in order_item.customizations.all()
             )
         return False
+
+
+class OrderPromotion(UUIDModel):
+    """A promotion that was live when the order was placed.
+
+    Saved at checkout so archiving or rescheduling a promotion never takes the
+    bonus away from customers who already ordered (nor grants one to orders
+    placed before it existed).
+    """
+
+    order = models.ForeignKey(
+        "orders.Order",
+        on_delete=models.CASCADE,
+        related_name="live_promotions",
+    )
+    promotion = models.ForeignKey(
+        Promotion,
+        on_delete=models.CASCADE,
+        related_name="orders_placed",
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["order", "promotion"],
+                name="unique_promotion_per_order",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.promotion} on order {self.order_id}"
 
 
 class Reward(UUIDModel, NamedModel, SlugifiedModel, AuditModel, ScheduleFields):

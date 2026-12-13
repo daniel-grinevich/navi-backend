@@ -17,6 +17,7 @@ class PointsReason(models.TextChoices):
     PROMOTION_BONUS = "promotion_bonus", _("Promotion bonus")
     REDEMPTION = "redemption", _("Reward redeemed")
     REDEMPTION_REVERSAL = "redemption_reversal", _("Reward redemption reversed")
+    ORDER_REVERSAL = "order_reversal", _("Order refunded")
     EXPIRY = "expiry", _("Points expired")
 
 

@@ -1,6 +1,7 @@
 import copy
 
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.utils.text import slugify
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
@@ -370,6 +371,20 @@ _ADMIN_READ_ONLY = [
 ]
 
 
+def _validate_new_slug(model, name):
+    """The slug is generated from the name on save; catch clashes up front."""
+    slug = slugify(name)
+    if not slug:
+        raise serializers.ValidationError(
+            {"name": "Use at least one unaccented letter or number."}
+        )
+    # Soft-deleted rows keep their slug, so they count too.
+    if model.objects.filter(slug=slug).exists():
+        raise serializers.ValidationError(
+            {"name": "This name is too similar to an existing or deleted one."}
+        )
+
+
 def validate_with_model_clean(serializer, attrs):
     """Run the model's ``clean()`` on the would-be instance.
 
@@ -384,6 +399,8 @@ def validate_with_model_clean(serializer, attrs):
         candidate.clean()
     except DjangoValidationError as exc:
         raise serializers.ValidationError(serializers.as_serializer_error(exc)) from exc
+    if serializer.instance is None:
+        _validate_new_slug(model, attrs["name"])
     return attrs
 
 

@@ -14,6 +14,7 @@ admin refund endpoint.
 import stripe
 from django.db import transaction
 
+from navi_backend.awards.services.redemption_service import reverse_order_redemptions
 from navi_backend.core.logging import get_logger
 from navi_backend.orders.models import MachineErrorLog
 from navi_backend.orders.models import Order
@@ -61,6 +62,8 @@ def fail_order(order, raspberry_pi, error_message):
         if not updated:
             raise OrderNotClaimedError
         rotate_qr_nonce(order.pk)
+        # Not left to the refund below: free orders have no charge to refund.
+        reverse_order_redemptions([order.pk])
         MachineErrorLog.objects.create(
             order=order,
             raspberry_pi=raspberry_pi,

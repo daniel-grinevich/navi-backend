@@ -7,6 +7,7 @@ from django.core.validators import MinValueValidator
 from django.db import models
 from django.utils.translation import gettext_lazy as _
 
+from navi_backend.awards.choices import RedemptionStatus
 from navi_backend.core.models import AuditModel
 from navi_backend.core.models import SlugifiedModel
 from navi_backend.core.models import UUIDModel
@@ -93,8 +94,7 @@ class Order(
         """Reward discounts on this order (prefetch ``reward_redemptions``).
 
         Every redemption counts, reversed ones included: reversing a redemption
-        refunds the points but never changes a price that was already
-        authorized with Stripe.
+        refunds the points but never changes what the order cost.
         """
         if not self.pk:
             return Decimal("0.00")
@@ -111,14 +111,28 @@ class Order(
         """What the customer pays. Hard floor at $0.00."""
         return max(Decimal("0.00"), self.subtotal - self.discount_total)
 
+    @property
+    def is_covered_by_rewards(self):
+        """True when reward discounts bring the price to $0: nothing to charge.
+
+        Only redemptions that still hold the customer's points count, so an
+        order whose points were handed back is never given away. A $0 price on
+        its own (e.g. an order without items) is not enough either.
+        """
+        if self.price > 0:
+            return False
+        redemptions = list(self.reward_redemptions.all())
+        return bool(redemptions) and all(
+            redemption.status == RedemptionStatus.APPLIED for redemption in redemptions
+        )
+
     def is_dispatchable(self):
         if self.order_status != "O":
             msg = "Order must be in 'ordered' status to dispatch."
             raise ValidationError(msg)
+        if self.is_covered_by_rewards:
+            return
         if not self.payment:
-            if self.price == 0:
-                # Fully covered by rewards: nothing to authorize or capture.
-                return
             msg = "Order has no payment associated."
             raise ValidationError(msg)
         if self.payment.status != "ready":
